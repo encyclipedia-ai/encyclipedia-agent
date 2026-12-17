@@ -4,6 +4,7 @@ import {
   MAX_STORY_UPLOAD_SEC,
   MIN_SUMMARY_SEC,
   planSubjectStoryScenes,
+  storyScenesForUpload,
   STORY_CONTEXT_SEC,
   SUBJECT_BRIDGE_SEC,
   uploadWindowForClip,
@@ -61,6 +62,33 @@ describe("planSubjectStoryScenes", () => {
     ]);
     assert.ok(scenes.length >= 2);
     assert.ok(scenes.every((scene) => scene.endSec - scene.startSec <= MAX_STORY_UPLOAD_SEC));
+  });
+});
+
+describe("storyScenesForUpload", () => {
+  it("prefers clipPlan.story over short-seeded subject clusters", () => {
+    const fromPlan = storyScenesForUpload(
+      [{ startSec: 100, endSec: 500 }],
+      [
+        { startSec: 200, endSec: 220, durationSec: 20, category: "Wrong short" },
+        { startSec: 400, endSec: 430, durationSec: 30, category: "Wrong short" },
+      ],
+      1000,
+    );
+    assert.deepEqual(fromPlan, [{ startSec: 100, endSec: 500 }]);
+  });
+
+  it("falls back to subject clusters when the API story is empty", () => {
+    const scenes = storyScenesForUpload(
+      [],
+      [
+        { startSec: 10, endSec: 25, durationSec: 15, category: "The office interview" },
+        { startSec: 95, endSec: 310, durationSec: 215, category: "The office interview" },
+      ],
+      1000,
+    );
+    assert.equal(scenes.length, 1);
+    assert.equal(scenes[0]?.startSec, Math.max(0, 10 - STORY_CONTEXT_SEC));
   });
 });
 
