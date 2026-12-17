@@ -81,6 +81,25 @@ export function uploadWindowForClip(
  * Continuous subject cuts from the finished clip list. Matches the API
  * planner used when Librarian closes the render list.
  */
+/**
+ * Prefer the API's moment+transcript `clipPlan.story` when present.
+ * Replanning from the capped short list drops the talk between peaks and
+ * produces wrong-subject / missing-payoff summary cards (summary loop run-001).
+ */
+export function storyScenesForUpload(
+  story: StoryScene[] | undefined,
+  clips: TimedClip[],
+  videoDurationSec = 0,
+): StoryScene[] {
+  const fromPlan = (story ?? []).filter((scene) => scene.endSec > scene.startSec);
+  if (fromPlan.length > 0) {
+    return fromPlan
+      .flatMap((scene) => chunkStoryScene(scene))
+      .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+  }
+  return planSubjectStoryScenes(clips, videoDurationSec);
+}
+
 export function planSubjectStoryScenes(
   clips: TimedClip[],
   videoDurationSec = 0,

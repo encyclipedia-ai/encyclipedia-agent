@@ -17,7 +17,7 @@ import {
   probeMediaFile,
 } from "./media-file.js";
 import { CLIP_CHECK_POOL, rememberCategory, runOrderedPool } from "./clip-pool.js";
-import { planSubjectStoryScenes, uploadWindowForClip } from "./clip-windows.js";
+import { storyScenesForUpload, uploadWindowForClip } from "./clip-windows.js";
 import { putFile } from "./upload.js";
 import {
   downloadAudio,
@@ -417,7 +417,9 @@ async function releaseYoutubeClips(
       uploadStoryScenes({
         cfg,
         videoId: video.id,
-        scenes: planSubjectStoryScenes(clips, video.duration),
+        // Prefer API moment+transcript story bounds; short-seeded subject
+        // clusters miss the discussion between peaks (summary loop run-001).
+        scenes: storyScenesForUpload(clipPlan.story, clips, video.duration),
         clipCount: clipPlan.clips.length,
         onLog,
         signal,
@@ -460,7 +462,7 @@ async function releaseLocalClips(
       uploadStoryScenes({
         cfg,
         videoId: video.id,
-        scenes: planSubjectStoryScenes(clips, video.duration),
+        scenes: storyScenesForUpload(clipPlan.story, clips, video.duration),
         clipCount: clipPlan.clips.length,
         onLog,
         signal,
