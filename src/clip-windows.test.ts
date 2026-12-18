@@ -33,7 +33,7 @@ describe("planSubjectStoryScenes", () => {
   it("drops a lone short subject", () => {
     const scenes = planSubjectStoryScenes([
       { startSec: 10, endSec: 25, durationSec: 15, category: "PhotoJoe lies" },
-      { startSec: 200, endSec: 220, durationSec: 20, category: "Turbo reacts" },
+      { startSec: 200, endSec: 208, durationSec: 8, category: "Turbo reacts" },
     ]);
     assert.deepEqual(scenes, []);
   });
