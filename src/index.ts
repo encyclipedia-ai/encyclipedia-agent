@@ -78,7 +78,21 @@ async function cmdLogin(): Promise<void> {
   console.log(`Signed in as ${cfg.email ?? cfg.uid}`);
 }
 
+let activeStop: (() => Promise<void>) | null = null;
+
+async function stopActiveHelper(): Promise<void> {
+  const stop = activeStop;
+  activeStop = null;
+  if (stop) await stop();
+}
+
 async function cmdStart(): Promise<void> {
+  const shutdown = () => {
+    void stopActiveHelper().finally(() => process.exit(0));
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+
   for (;;) {
     const session = await restoreSession();
     if (!session) await cmdLogin();
@@ -86,11 +100,12 @@ async function cmdStart(): Promise<void> {
       const stop = startHelperLoop((snap) => {
         console.log(snap.message);
         if (snap.status === "signed_out") {
-          stop();
-          resolve();
+          void stop().finally(resolve);
         }
       });
+      activeStop = stop;
     });
+    activeStop = null;
   }
 }
 
@@ -131,7 +146,7 @@ async function main(): Promise<void> {
       await cmdLogin();
       break;
     case "logout":
-      signOut();
+      await signOut();
       console.log("Signed out.");
       break;
     case "clip": {

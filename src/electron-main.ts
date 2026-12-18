@@ -30,7 +30,8 @@ const brandAsset = (...parts: string[]) =>
 app.setName("Encyclipedia - Librarian");
 
 let win: BrowserWindow | null = null;
-let stopLoop: (() => void) | null = null;
+let stopLoop: (() => Promise<void>) | null = null;
+let helperStop: Promise<void> = Promise.resolve();
 let last: HelperSnapshot = {
   status: "starting",
   email: null,
@@ -51,8 +52,8 @@ function emit(snap: Omit<HelperSnapshot, "queue"> & { queue?: HelperSnapshot["qu
   send("helper:state", last);
 }
 
-function beginLoop(): void {
-  stopLoop?.();
+async function beginLoop(): Promise<void> {
+  await stopLoop?.();
   stopLoop = startHelperLoop(emit);
 }
 
@@ -200,7 +201,7 @@ ipcMain.handle(
         busy: true,
         queue: last.queue,
       });
-      beginLoop();
+      await beginLoop();
       return { ok: true, email: cfg.email ?? email };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -247,7 +248,7 @@ ipcMain.handle("helper:sign-in-google", async () => {
       message: "Taking up the post…",
       busy: true,
     });
-    beginLoop();
+    await beginLoop();
     return { ok: true, email: cfg.email ?? null };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -267,10 +268,10 @@ ipcMain.handle("helper:sign-in-google", async () => {
   }
 });
 
-ipcMain.handle("helper:sign-out", () => {
-  stopLoop?.();
+ipcMain.handle("helper:sign-out", async () => {
+  await stopLoop?.();
   stopLoop = null;
-  signOut();
+  await signOut();
   emit({
     status: "signed_out",
     email: null,
@@ -323,7 +324,7 @@ app.whenReady().then(async () => {
   }
   createWindow();
   const sessionCfg = await restoreSession();
-  if (sessionCfg) beginLoop();
+  if (sessionCfg) await beginLoop();
   else {
     emit({
       status: "signed_out",
@@ -335,7 +336,7 @@ app.whenReady().then(async () => {
   updater = initializeUpdater({
     restartBlocked: () => googleSignInOpen || signInInProgress,
     prepareToInstall: () => {
-      stopLoop?.();
+      helperStop = Promise.resolve(stopLoop?.());
       stopLoop = null;
     },
     sendStatus: (snapshot) => send("helper:update-state", snapshot),
@@ -346,11 +347,17 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => {
-  stopLoop?.();
   app.quit();
 });
 
-app.on("before-quit", () => {
+let quitting = false;
+app.on("before-quit", (event) => {
+  if (quitting) return;
+  event.preventDefault();
+  quitting = true;
   updater?.dispose();
-  stopLoop?.();
+  void Promise.resolve(stopLoop?.() ?? helperStop).finally(() => {
+    stopLoop = null;
+    app.quit();
+  });
 });

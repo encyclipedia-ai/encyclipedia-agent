@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { AgentConfig } from "./config.js";
 import { ensureFreshToken } from "./auth.js";
 import {
@@ -210,17 +211,52 @@ async function request<T>(
   return parsed as T;
 }
 
-export function register(cfg: AgentConfig, osName: string, name: string) {
-  return request(cfg, "/api/agent/register", {
-    method: "POST",
-    body: JSON.stringify({ deviceId: cfg.deviceId, os: osName, name }),
+let presenceSession: string | null = null;
+
+export function beginPresenceSession(): string {
+  presenceSession = randomUUID();
+  return presenceSession;
+}
+
+export function currentPresenceSession(): string | null {
+  return presenceSession;
+}
+
+function presenceBody(
+  cfg: AgentConfig,
+  extra: Record<string, string> = {},
+  session: string | null = presenceSession,
+) {
+  return JSON.stringify({
+    deviceId: cfg.deviceId,
+    ...(session ? { presenceSession: session } : {}),
+    ...extra,
   });
 }
 
-export function heartbeat(cfg: AgentConfig) {
+export function register(
+  cfg: AgentConfig,
+  osName: string,
+  name: string,
+  session: string | null = presenceSession,
+) {
+  return request(cfg, "/api/agent/register", {
+    method: "POST",
+    body: presenceBody(cfg, { os: osName, name }, session),
+  });
+}
+
+export function heartbeat(cfg: AgentConfig, session: string | null = presenceSession) {
   return request(cfg, "/api/agent/heartbeat", {
     method: "POST",
-    body: JSON.stringify({ deviceId: cfg.deviceId }),
+    body: presenceBody(cfg, {}, session),
+  });
+}
+
+export function markOffline(cfg: AgentConfig, session: string | null = presenceSession) {
+  return request(cfg, "/api/agent/offline", {
+    method: "POST",
+    body: presenceBody(cfg, {}, session),
   });
 }
 
