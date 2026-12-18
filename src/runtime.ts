@@ -120,9 +120,13 @@ export async function completeGoogleSignIn(
   return finishSignIn(cfg);
 }
 
-export function signOut(): void {
+export async function signOut(): Promise<void> {
+  const cfg = loadConfig();
+  if (cfg.idToken) {
+    await api.markOffline(cfg, api.currentPresenceSession()).catch(() => {});
+  }
   clearUnfinishedQueue();
-  clearSession(loadConfig());
+  clearSession(cfg);
 }
 
 let workLock: Promise<void> = Promise.resolve();
@@ -193,9 +197,12 @@ export async function cancelQueuedJob(itemId: string): Promise<void> {
   await api.cancelJob(cfg, jobId).catch(() => {});
 }
 
-export function startHelperLoop(onUpdate: HelperListener): () => void {
+export function startHelperLoop(onUpdate: HelperListener): () => Promise<void> {
   sweepDownloadTemps();
+  const presenceSession = api.beginPresenceSession();
   let stopped = false;
+  let finishing: Promise<void> | null = null;
+  let heartbeatInFlight: Promise<unknown> | null = null;
   let cfg: AgentConfig | null = null;
   let lastStatus: HelperStatus = "starting";
   let lastMessage = "Opening the stacks…";
@@ -322,12 +329,14 @@ export function startHelperLoop(onUpdate: HelperListener): () => void {
       await ensureTools();
     } catch (err) {
       emit("error", err instanceof Error ? err.message : String(err));
+      await finish();
       return;
     }
 
     const session = await restoreSession();
     if (!session) {
       emit("signed_out", "Sign in to connect Librarian to your account.");
+      await finish();
       return;
     }
     let authed = session;
@@ -341,17 +350,27 @@ export function startHelperLoop(onUpdate: HelperListener): () => void {
         cfg = authed;
       } catch (err) {
         emit("signed_out", err instanceof Error ? err.message : "Please sign in again.");
+        await finish();
         return;
       }
       const now = Date.now();
       if (now - lastHeartbeat >= 15_000) {
-        await api.heartbeat(authed).catch((err: Error) => {
-          emit("error", `Could not reach encyclipedia (${err.message}). Retrying…`);
-        });
-        lastHeartbeat = now;
-        if (!stopped && !activeMachineWork()) {
-          emit("running", "Librarian is online. Waiting for the next job…");
+        const beat = api.heartbeat(authed, presenceSession);
+        heartbeatInFlight = beat;
+        try {
+          await beat;
+          if (!stopped && !activeMachineWork()) {
+            emit("running", "Librarian is online. Waiting for the next job…");
+          }
+        } catch (err) {
+          emit(
+            "error",
+            `Could not reach encyclipedia (${err instanceof Error ? err.message : err}). Retrying…`,
+          );
+        } finally {
+          if (heartbeatInFlight === beat) heartbeatInFlight = null;
         }
+        lastHeartbeat = now;
       }
       if (!hasMachineWork()) {
         let claim: api.ClaimedJob | null = null;
@@ -379,10 +398,20 @@ export function startHelperLoop(onUpdate: HelperListener): () => void {
       }
       await new Promise((r) => setTimeout(r, 3_000));
     }
+    await finish();
   })();
 
-  return () => {
-    stopped = true;
-    unsubscribeQueue();
-  };
+  async function finish(): Promise<void> {
+    if (finishing) return finishing;
+    finishing = (async () => {
+      stopped = true;
+      unsubscribeQueue();
+      await heartbeatInFlight?.catch(() => {});
+      const current = cfg ?? loadConfig();
+      if (current.idToken) await api.markOffline(current, presenceSession).catch(() => {});
+    })();
+    return finishing;
+  }
+
+  return () => finish();
 }
