@@ -18,9 +18,10 @@ export const STORY_CONTEXT_SEC = 20;
 
 /**
  * A subject cut shorter than this is not worth a summary upload.
- * Lone viral peaks stay shorts; only longer discussions become summaries.
+ * Lone viral peaks stay shorts. A discussion that ends with its subject
+ * is kept even when that subject is shorter than five minutes.
  */
-export const MIN_SUMMARY_SEC = 5 * 60;
+export const MIN_SUMMARY_SEC = 60;
 
 export type TimedClip = {
   startSec: number;
