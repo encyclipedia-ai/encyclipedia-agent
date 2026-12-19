@@ -10,6 +10,7 @@ import {
   handoffRecut,
   handoffRemoteJob,
   jobNeedsLibrarianMedia,
+  resumeStoryUploadRegistration,
   runClip,
   waitForWorker,
   type LogFn,
@@ -23,6 +24,7 @@ import {
   getQueue,
   hasMachineWork,
   onQueueChange,
+  retryQueueItem,
   setQueueProcessor,
   updateQueueItem,
   workSignal,
@@ -31,6 +33,7 @@ import {
 import { ensureTools, refreshYtdlpIfNeeded } from "./tools.js";
 import { assertReadableVideo } from "./media-file.js";
 import { sweepDownloadTemps } from "./ytdlp.js";
+import { listStoryUploadRecoveries, loadStoryUploadRecovery } from "./story-upload-recovery.js";
 
 export type HelperStatus = "signed_out" | "starting" | "running" | "working" | "error";
 
@@ -197,6 +200,24 @@ export async function cancelQueuedJob(itemId: string): Promise<void> {
   await api.cancelJob(cfg, jobId).catch(() => {});
 }
 
+/** Resume a failed queue row only while its local story-upload manifest exists. */
+export async function resumeStoryUploadJob(itemId: string): Promise<void> {
+  const item = getQueue().find((row) => row.id === itemId);
+  if (!item || item.phase !== "error" || !item.remoteJobId || !item.recoveryAvailable) {
+    throw new Error("This job has no resumable story-upload recovery on this computer.");
+  }
+  const recovery = await loadStoryUploadRecovery(item.remoteJobId);
+  if (!recovery) throw new Error("The local story-upload recovery file is no longer available.");
+  const cfg = await ensureFreshToken(loadConfig());
+  const job = await api.getJob(cfg, recovery.jobId);
+  if (["cancelled", "error", "done"].includes(job.status)) {
+    const message = `Story-window recovery cannot resume because the API job is ${job.status}; submit a new job instead.`;
+    updateQueueItem(itemId, { recoveryAvailable: false, detail: message, error: message });
+    throw new Error(message);
+  }
+  if (!retryQueueItem(itemId)) throw new Error("This job is no longer available to resume.");
+}
+
 export function startHelperLoop(onUpdate: HelperListener): () => Promise<void> {
   sweepDownloadTemps();
   const presenceSession = api.beginPresenceSession();
@@ -232,18 +253,36 @@ export function startHelperLoop(onUpdate: HelperListener): () => Promise<void> {
     const signal = workSignal(item.id);
     if (signal.aborted) throw new JobCancelledError();
     let cloudJobId: string;
+    const recovery = item.remoteJobId
+      ? await loadStoryUploadRecovery(item.remoteJobId)
+      : null;
+    if (recovery) report({ recoveryAvailable: true });
     if (item.remoteJobId) {
       const preview = await api.getJob(authed, item.remoteJobId);
       if (preview.status === "cancelled") {
         throw new JobCancelledError();
       }
     }
-    if (item.localPath && item.remoteJobId) {
+    if (recovery) {
+      const current = await api.getJob(authed, recovery.jobId);
+      if (["cancelled", "error", "done"].includes(current.status)) {
+        throw new Error(`Story-window recovery is blocked because job is ${current.status}.`);
+      }
+      report({ phase: "upload", percent: null, detail: "Resuming story-window registration…" });
+      try {
+        await resumeStoryUploadRegistration(authed, recovery, onLog, signal);
+      } catch (error) {
+        report({ recoveryAvailable: true });
+        throw error;
+      }
+      cloudJobId = recovery.jobId;
+    } else if (item.localPath && item.remoteJobId) {
       const videoId = item.videoId;
       if (!videoId) throw new Error("The API did not return a video id for this file.");
       const job = await api.getJob(authed, item.remoteJobId);
-      cloudJobId = jobNeedsLibrarianMedia(job.status)
-        ? await handoffLocalFile(
+      if (jobNeedsLibrarianMedia(job.status)) {
+        try {
+          cloudJobId = await handoffLocalFile(
             authed,
             {
               filePath: item.localPath,
@@ -253,8 +292,14 @@ export function startHelperLoop(onUpdate: HelperListener): () => Promise<void> {
             },
             onLog,
             signal,
-          )
-        : item.remoteJobId;
+          );
+        } catch (error) {
+          if (await loadStoryUploadRecovery(item.remoteJobId)) report({ recoveryAvailable: true });
+          throw error;
+        }
+      } else {
+        cloudJobId = item.remoteJobId;
+      }
     } else if (item.remoteJobId) {
       const job = await api.getJob(authed, item.remoteJobId);
       const claim = {
@@ -279,7 +324,12 @@ export function startHelperLoop(onUpdate: HelperListener): () => Promise<void> {
           "This volume was submitted as a file on this computer. Choose the file in Librarian to continue.",
         );
       } else {
-        cloudJobId = await handoffRemoteJob(authed, claim, onLog, signal);
+        try {
+          cloudJobId = await handoffRemoteJob(authed, claim, onLog, signal);
+        } catch (error) {
+          if (await loadStoryUploadRecovery(item.remoteJobId)) report({ recoveryAvailable: true });
+          throw error;
+        }
       }
     } else {
       throw new Error("Choose a video file first.");
@@ -313,12 +363,13 @@ export function startHelperLoop(onUpdate: HelperListener): () => Promise<void> {
           return;
         }
         const message = err instanceof Error ? err.message : String(err);
-        updateQueueItem(item.id, {
+        void loadStoryUploadRecovery(cloudJobId).then((recovery) => updateQueueItem(item.id, {
           phase: "error",
           percent: null,
           detail: message,
           error: message,
-        });
+          recoveryAvailable: Boolean(recovery),
+        }));
       });
     return { cloudJobId };
   });
@@ -341,6 +392,31 @@ export function startHelperLoop(onUpdate: HelperListener): () => Promise<void> {
     }
     let authed = session;
     cfg = authed;
+
+    // A previous process may have exited after some batch appends succeeded.
+    // Requeue those jobs locally with their persisted plan; the API does not
+    // re-claim worker-owned incremental jobs, so waiting for claim would strand
+    // their unsealed manifests indefinitely.
+    for (const recovery of await listStoryUploadRecoveries()) {
+      if (stopped) break;
+      if (recovery.source.kind === "local") {
+        enqueueLocal(recovery.youtubeUrl, recovery.clipLength, {
+          remoteJobId: recovery.jobId,
+          localPath: recovery.source.filePath,
+          title: recovery.videoTitle,
+          videoId: recovery.videoId,
+        });
+      } else {
+        enqueueRemote({
+          jobId: recovery.jobId,
+          youtubeUrl: recovery.youtubeUrl,
+          clipLength: recovery.clipLength,
+          kind: "process",
+          title: recovery.videoTitle,
+          videoId: recovery.videoId,
+        });
+      }
+    }
 
     emit("running", "Librarian is online and connected to your account.");
     let lastHeartbeat = 0;

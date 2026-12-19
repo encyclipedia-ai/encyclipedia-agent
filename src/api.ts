@@ -121,12 +121,23 @@ export interface ReviewWindow {
   durationSec: number;
 }
 
+export interface StoryWindowRef extends ReviewWindow {
+  /** Stable global story-scene/object index, not the index within a batch. */
+  index: number;
+}
+
 export interface UploadTarget {
   bucket: string;
   objectKey: string;
   uploadUrl: string;
   method: "PUT";
   headers: Record<string, string>;
+}
+
+export interface StoryUploadTarget extends UploadTarget {
+  attemptId: string;
+  index: number;
+  createOnly: true;
 }
 
 export interface DownloadTarget {
@@ -532,14 +543,77 @@ export function finishRender(
   cfg: AgentConfig,
   jobId: string,
   signal?: AbortSignal,
-  storyWindows?: ReviewWindow[],
 ) {
   return request<{ jobId: string; status: string }>(
     cfg,
     `/api/agent/jobs/${encodeURIComponent(jobId)}/finish-render`,
     {
       method: "POST",
-      body: JSON.stringify(storyWindows?.length ? { storyWindows } : {}),
+      body: JSON.stringify({}),
+      signal,
+    },
+  );
+}
+
+/** Mark D1 story-window protocol adoption before releasing any moments. */
+export function startStoryWindowUpload(
+  cfg: AgentConfig,
+  jobId: string,
+  signal?: AbortSignal,
+) {
+  return request<{ jobId: string }>(
+    cfg,
+    `/api/agent/jobs/${encodeURIComponent(jobId)}/story-windows/pending`,
+    { method: "POST", body: JSON.stringify({}), signal },
+  );
+}
+
+/** Persist the expected scene count before requesting any story object URLs. */
+export function planStoryWindowUpload(
+  cfg: AgentConfig,
+  jobId: string,
+  expectedCount: number,
+  signal?: AbortSignal,
+) {
+  return request<{ jobId: string; expectedCount: number; attemptId: string }>(
+    cfg,
+    `/api/agent/jobs/${encodeURIComponent(jobId)}/story-windows/plan`,
+    { method: "POST", body: JSON.stringify({ expectedCount }), signal },
+  );
+}
+
+/** Request the stable job/attempt/scene-scoped, create-only story object ref. */
+export function requestStoryWindowUploadUrl(
+  cfg: AgentConfig,
+  jobId: string,
+  index: number,
+  signal?: AbortSignal,
+) {
+  return request<StoryUploadTarget>(
+    cfg,
+    `/api/agent/jobs/${encodeURIComponent(jobId)}/story-windows/upload-url`,
+    { method: "POST", body: JSON.stringify({ index, contentType: "video/mp4" }), signal },
+  );
+}
+
+/** Append one bounded, idempotent batch of story-window references to a job. */
+export function appendStoryWindows(
+  cfg: AgentConfig,
+  jobId: string,
+  body: { batchId: string; windows: StoryWindowRef[] },
+  signal?: AbortSignal,
+) {
+  return request<{
+    jobId: string;
+    batchId: string;
+    acceptedCount: number;
+    duplicate: boolean;
+  }>(
+    cfg,
+    `/api/agent/jobs/${encodeURIComponent(jobId)}/story-windows/batches`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
       signal,
     },
   );

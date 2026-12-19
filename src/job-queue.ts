@@ -31,6 +31,7 @@ export interface QueueItem {
   percent: number | null;
   detail: string;
   error?: string;
+  recoveryAvailable?: boolean;
   editVersion?: number;
   addedAt: number;
 }
@@ -38,7 +39,7 @@ export interface QueueItem {
 export type QueuePatch = Partial<
   Pick<
     QueueItem,
-    "phase" | "percent" | "detail" | "title" | "cloudJobId" | "error" | "editVersion"
+    "phase" | "percent" | "detail" | "title" | "cloudJobId" | "error" | "editVersion" | "recoveryAvailable"
   >
 >;
 
@@ -87,7 +88,8 @@ export function updateQueueItem(id: string, patch: QueuePatch): void {
   const item = items.find((row) => row.id === id);
   if (!item) return;
   if (isFinishedPhase(item.phase)) {
-    if (!patch.phase || !isFinishedPhase(patch.phase)) return;
+    const isRecoveryRetry = item.phase === "error" && item.recoveryAvailable && patch.phase === "queued";
+    if (!isRecoveryRetry && (!patch.phase || !isFinishedPhase(patch.phase))) return;
   }
   const phaseChanged = patch.phase !== undefined && patch.phase !== item.phase;
   Object.assign(item, patch);
@@ -149,6 +151,21 @@ export function cancelQueueItem(itemId: string): QueueItem | null {
   });
   const cancelled = items.find((row) => row.id === itemId);
   return cancelled ? { ...cancelled } : null;
+}
+
+/** Requeue an errored row only when runtime has confirmed a saved recovery manifest. */
+export function retryQueueItem(itemId: string): QueueItem | null {
+  const item = items.find((row) => row.id === itemId);
+  if (!item || item.phase !== "error" || !item.recoveryAvailable) return null;
+  updateQueueItem(itemId, {
+    phase: "queued",
+    percent: null,
+    detail: "Resuming saved story-window recovery…",
+    error: undefined,
+  });
+  void drain();
+  const queued = items.find((row) => row.id === itemId);
+  return queued ? { ...queued } : null;
 }
 
 function makeItem(

@@ -10,6 +10,7 @@ export async function putFile(
   filePath: string,
   onProgress?: UploadProgressFn,
   signal?: AbortSignal,
+  options: { acceptPreconditionFailed?: boolean } = {},
 ): Promise<void> {
   const total = statSync(filePath).size;
   let sent = 0;
@@ -39,7 +40,11 @@ export async function putFile(
     err.name = "AbortError";
     throw err;
   }
-  if (!res.ok) {
+  // A retried create-only PUT can return 412 after an earlier request
+  // committed but its response was lost. The existing object is the stable
+  // scene ref; never retry it with a different key or claim stronger GCS
+  // immutability guarantees than the signed precondition provides.
+  if (!res.ok && !(options.acceptPreconditionFailed && res.status === 412)) {
     const text = await res.text().catch(() => "");
     throw new Error(`upload failed ${res.status}: ${text.slice(0, 300)}`);
   }

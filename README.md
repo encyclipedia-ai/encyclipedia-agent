@@ -73,6 +73,12 @@ Librarian installs and relaunches only when its queue has no queued, local, or
 renderer-waiting jobs and no sign-in window is open. Completed and failed jobs
 do not block an update. Development sessions do not contact the release feed.
 
+## Story upload recovery
+
+Librarian writes a recovery manifest to its local application data directory before uploading story windows. If a bounded upload or batch-append retry fails while the API job is still recoverable, the queue shows **Resume upload**; the action replays stable batch IDs and only clears the manifest after the finish-render request succeeds. A prior-process manifest is also scanned when Librarian starts.
+
+Recovery is best-effort and **machine-local**: the manifest is not synchronized or backed up. A local-file recovery requires the original source path to remain mounted, readable, and unchanged. Moving the file, unmounting its volume, changing computers, deleting app data, or losing the manifest prevents recovery; keep the source available and Librarian on the same computer. You must restart Librarian to discover a manifest left by an app-process exit. This is separate from API/worker retries and cannot resume jobs already `error`, `cancelled`, or `done` on the API; those require a new job rather than replaying the old one.
+
 ## Browser cookies
 
 Downloads first try without browser cookies. If YouTube requires login or
