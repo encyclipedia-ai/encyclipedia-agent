@@ -5,6 +5,7 @@ import {
   enqueueLocal,
   getQueue,
   queueIsIdle,
+  retryQueueItem,
   updateQueueItem,
   workSignal,
   type WorkPhase,
@@ -14,6 +15,18 @@ test("queue is idle when it is empty or all jobs are terminal", () => {
   assert.equal(queueIsIdle([], false), true);
   assert.equal(queueIsIdle([{ phase: "done" }, { phase: "error" }], false), true);
   assert.equal(queueIsIdle([{ phase: "cancelled" }], false), true);
+});
+
+test("only an errored row with saved recovery can be resumed", () => {
+  const item = enqueueLocal("https://youtube.example/recover-me", "short", {
+    remoteJobId: "job-recovery-queue-test",
+  });
+  updateQueueItem(item.id, { phase: "error", detail: "Upload retries exhausted." });
+  assert.equal(retryQueueItem(item.id), null);
+  updateQueueItem(item.id, { phase: "error", recoveryAvailable: true });
+  const resumed = retryQueueItem(item.id);
+  assert.equal(resumed?.phase, "queued");
+  assert.equal(resumed?.recoveryAvailable, true);
 });
 
 test("every unfinished phase blocks an update restart", () => {

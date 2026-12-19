@@ -9,6 +9,7 @@ import { loadConfig } from "./config.js";
 import {
   completeGoogleSignIn,
   cancelQueuedJob,
+  resumeStoryUploadJob,
   queueLocalFile,
   restoreSession,
   signIn,
@@ -302,6 +303,13 @@ ipcMain.handle("helper:cancel-job", async (_evt, body: { id?: string }) => {
   const id = body.id?.trim() ?? "";
   if (!id) throw new Error("That job is no longer in the queue.");
   await cancelQueuedJob(id);
+  return { ok: true };
+});
+
+ipcMain.handle("helper:resume-story-upload", async (_evt, body: { id?: string }) => {
+  const id = body?.id?.trim();
+  if (!id) throw new Error("That recovery is no longer in the queue.");
+  await resumeStoryUploadJob(id);
   return { ok: true };
 });
 

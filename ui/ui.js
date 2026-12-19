@@ -71,8 +71,9 @@ const PHASE_RANK = {
 };
 
 function renderQueue(items) {
-  const list = (Array.isArray(items) ? items : [])
-    .filter((item) => ACTIVE_PHASES.has(item.phase))
+  const allItems = Array.isArray(items) ? items : [];
+  const list = allItems
+    .filter((item) => ACTIVE_PHASES.has(item.phase) || (item.phase === "error" && item.recoveryAvailable))
     .sort(
       (a, b) =>
         (PHASE_RANK[a.phase] ?? 9) - (PHASE_RANK[b.phase] ?? 9) ||
@@ -120,12 +121,21 @@ function renderQueue(items) {
         : "Waiting"
       : item.detail || "";
   li.append(title, meta, detail);
-  const cancel = document.createElement("button");
-  cancel.type = "button";
-  cancel.className = "queue-cancel";
-  cancel.dataset.cancelId = item.id;
-  cancel.textContent = "Cancel";
-  li.append(cancel);
+  if (item.phase === "error" && item.recoveryAvailable) {
+    const resume = document.createElement("button");
+    resume.type = "button";
+    resume.className = "queue-cancel queue-resume";
+    resume.dataset.resumeId = item.id;
+    resume.textContent = "Resume upload";
+    li.append(resume);
+  } else {
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "queue-cancel";
+    cancel.dataset.cancelId = item.id;
+    cancel.textContent = "Cancel";
+    li.append(cancel);
+  }
   if (item.percent != null && (item.phase === "download" || item.phase === "upload")) {
     const bar = document.createElement("div");
     bar.className = "bar";
@@ -240,6 +250,15 @@ signOutBtn.addEventListener("click", () => {
 });
 
 queueEl.addEventListener("click", (event) => {
+  const resume = event.target.closest("[data-resume-id]");
+  if (resume) {
+    resume.disabled = true;
+    void window.helper.resumeStoryUpload(resume.dataset.resumeId).catch((err) => {
+      resume.disabled = false;
+      statusMessage.textContent = err instanceof Error ? err.message : String(err);
+    });
+    return;
+  }
   const button = event.target.closest("[data-cancel-id]");
   if (!button) return;
   button.disabled = true;

@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld("helper", {
     ipcRenderer.invoke("helper:clip-file", { path: filePath, clipLength }),
   pickClip: () => ipcRenderer.invoke("helper:pick-clip"),
   cancelJob: (id) => ipcRenderer.invoke("helper:cancel-job", { id }),
+  resumeStoryUpload: (id) => ipcRenderer.invoke("helper:resume-story-upload", { id }),
   onState: (fn) => {
     const listener = (_event, snap) => fn(snap);
     ipcRenderer.on("helper:state", listener);

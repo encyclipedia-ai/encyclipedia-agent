@@ -18,6 +18,16 @@ import {
 } from "./media-file.js";
 import { CLIP_CHECK_POOL, rememberCategory, runOrderedPool } from "./clip-pool.js";
 import { storyScenesForUpload, uploadWindowForClip } from "./clip-windows.js";
+import {
+  finishStoryRenderIdempotently,
+  releaseWithPendingStoryWindowProtocol,
+  uploadStoryWindowsBatched,
+} from "./story-upload.js";
+import {
+  clearStoryUploadRecovery,
+  saveStoryUploadRecovery,
+  type StoryUploadRecovery,
+} from "./story-upload-recovery.js";
 import { putFile } from "./upload.js";
 import {
   downloadAudio,
@@ -416,6 +426,7 @@ async function releaseYoutubeClips(
     prepareStoryWindows: (clips) =>
       uploadStoryScenes({
         cfg,
+        jobId,
         videoId: video.id,
         // Prefer API moment+transcript story bounds; short-seeded subject
         // clusters miss the discussion between peaks (summary loop run-001).
@@ -424,6 +435,12 @@ async function releaseYoutubeClips(
         onLog,
         signal,
         materialize: sectionFile,
+        recovery: {
+          youtubeUrl: url,
+          clipLength,
+          videoTitle: video.title,
+          source: { kind: "youtube" },
+        },
       }),
   });
 }
@@ -461,6 +478,7 @@ async function releaseLocalClips(
     prepareStoryWindows: (clips) =>
       uploadStoryScenes({
         cfg,
+        jobId,
         videoId: video.id,
         scenes: storyScenesForUpload(clipPlan.story, clips, video.duration),
         clipCount: clipPlan.clips.length,
@@ -471,54 +489,96 @@ async function releaseLocalClips(
           await cutMediaSection(sourcePath, startSec, durationSec, cutPath);
           return cutPath;
         },
+        recovery: {
+          youtubeUrl: `local://${encodeURIComponent(path.basename(sourcePath))}`,
+          clipLength,
+          videoTitle: video.title,
+          source: { kind: "local", filePath: sourcePath },
+        },
       }),
   });
 }
 
-/** How many story windows to download/upload at once (matches download slots). */
-const STORY_UPLOAD_POOL = 2;
-
 async function uploadStoryScenes(input: {
   cfg: AgentConfig;
+  jobId: string;
   videoId: string;
   scenes: Array<{ startSec: number; endSec: number }>;
   clipCount: number;
+  recovery: Pick<StoryUploadRecovery, "youtubeUrl" | "clipLength" | "videoTitle" | "source">;
   onLog?: LogFn;
   signal?: AbortSignal;
   materialize: (startSec: number, durationSec: number, name: string) => Promise<string>;
-}): Promise<api.ReviewWindow[]> {
-  const uploaded: api.ReviewWindow[] = new Array(input.scenes.length);
-  let next = 0;
-  const workers = Math.max(1, Math.min(STORY_UPLOAD_POOL, input.scenes.length));
-  const run = async () => {
-    while (true) {
-      const index = next;
-      next += 1;
-      if (index >= input.scenes.length) return;
-      const scene = input.scenes[index]!;
-      const durationSec = scene.endSec - scene.startSec;
-      say(input.onLog, `Downloading story window ${index + 1}/${input.scenes.length}…`, {
-        phase: "download",
-        percent: 0,
-      });
-      const videoPath = await input.materialize(scene.startSec, durationSec, `story_${index}`);
-      uploaded[index] = await uploadWindow(
-        input.cfg,
-        input.videoId,
-        videoPath,
-        { startSec: scene.startSec, durationSec },
-        input.clipCount + index,
-        index,
-        input.scenes.length,
-        "story window",
-        input.onLog,
-        input.signal,
-      );
-    }
-  };
-  await Promise.all(Array.from({ length: workers }, () => run()));
-  return uploaded;
+}): Promise<void> {
+  await saveStoryUploadRecovery({
+    jobId: input.jobId,
+    youtubeUrl: input.recovery.youtubeUrl,
+    clipLength: input.recovery.clipLength,
+    videoId: input.videoId,
+    videoTitle: input.recovery.videoTitle,
+    clipCount: input.clipCount,
+    scenes: input.scenes,
+    source: input.recovery.source,
+  });
+  try {
+    await uploadStoryWindowsBatched({
+      jobId: input.jobId,
+      scenes: input.scenes,
+      plan: async (expectedCount) => api.planStoryWindowUpload(input.cfg, input.jobId, expectedCount, input.signal),
+      upload: async (scene, index, plannedAttemptId) => {
+        const durationSec = scene.endSec - scene.startSec;
+        say(input.onLog, `Downloading story window ${index + 1}/${input.scenes.length}…`, {
+          phase: "download",
+          percent: 0,
+        });
+        const videoPath = await input.materialize(scene.startSec, durationSec, `story_${index}`);
+        let target: api.StoryUploadTarget;
+        try {
+          target = await api.requestStoryWindowUploadUrl(input.cfg, input.jobId, index, input.signal);
+        } catch (error) {
+          // A replay after a successful finish sees a stable plan but D1 no
+          // longer issues upload URLs. Let the caller repeat idempotent finish;
+          // finish itself proves the expected complete manifest was sealed.
+          if (error instanceof api.AgentApiError && error.status === 409) {
+            throw new StoryUploadAlreadyClosedError();
+          }
+          throw error;
+        }
+        if (target.index !== index || target.attemptId !== plannedAttemptId || !target.createOnly) {
+          throw new Error(`D1 returned a mismatched story upload target for scene ${index}`);
+        }
+        await putFile(
+          target,
+          videoPath,
+          (percent, sent, size) => {
+            input.onLog?.({
+              phase: "upload",
+              percent,
+              detail: `Uploading story window ${index + 1} · ${percent}% · ${formatBytes(sent)} of ${formatBytes(size)}`,
+            });
+          },
+          input.signal,
+          { acceptPreconditionFailed: target.createOnly },
+        );
+        return {
+          index,
+          bucket: target.bucket,
+          objectKey: target.objectKey,
+          startSec: scene.startSec,
+          durationSec,
+        };
+      },
+      append: async (batchId, windows) => {
+        await api.appendStoryWindows(input.cfg, input.jobId, { batchId, windows }, input.signal);
+      },
+    });
+  } catch (error) {
+    if (error instanceof StoryUploadAlreadyClosedError) return;
+    throw error;
+  }
 }
+
+class StoryUploadAlreadyClosedError extends Error {}
 
 async function uploadWindow(
   cfg: AgentConfig,
@@ -567,7 +627,8 @@ async function releaseMoments(input: {
   onLog?: LogFn;
   signal?: AbortSignal;
   prepareWindow: (clip: api.ClipPlanItem, index: number) => Promise<api.ReviewWindow>;
-  prepareStoryWindows?: (clips: api.ClipPlanItem[]) => Promise<api.ReviewWindow[]>;
+  /** Resolves only after every story-window batch has been accepted. */
+  prepareStoryWindows: (clips: api.ClipPlanItem[]) => Promise<void>;
 }): Promise<void> {
   const { cfg, jobId, video, clipPlan, clipLength, onLog, signal } = input;
   let costUsd = clipPlan.costUsd;
@@ -583,81 +644,137 @@ async function releaseMoments(input: {
     title: item.title,
   }));
   const refinedClips: api.ClipPlanItem[] = clipPlan.clips.map((clip) => ({ ...clip }));
-  try {
-    await runOrderedPool({
-      count: total,
-      limit: CLIP_CHECK_POOL,
-      start: async (index) => {
-        const original = clipPlan.clips[index]!;
-        const window = await input.prepareWindow(original, index);
-        let clip = original;
-        let addedCost = 0;
-        let addedEvents: api.UsageEvent[] = [];
-        say(onLog, `Checking clip ${index + 1}/${total} against the video…`, {
-          phase: "analyze",
-          percent: null,
-        });
-        try {
-          const refined = await api.refineJob(
-            cfg,
-            jobId,
-            {
-              windows: [window],
-              clips: [original],
-              clipLength,
-              videoTitle: video.title,
-              knownCategories: [...categories],
-              scope: "moment",
-            },
-            signal,
+  await releaseWithPendingStoryWindowProtocol({
+    // This must precede every render-clip request. A failed marker write stops
+    // release completely instead of allowing an ambiguous legacy finish.
+    startPending: () => api.startStoryWindowUpload(cfg, jobId, signal),
+    releaseMoments: async () => {
+      await runOrderedPool({
+        count: total,
+        limit: CLIP_CHECK_POOL,
+        start: async (index) => {
+          const original = clipPlan.clips[index]!;
+          const window = await input.prepareWindow(original, index);
+          let clip = original;
+          let addedCost = 0;
+          let addedEvents: api.UsageEvent[] = [];
+          say(onLog, `Checking clip ${index + 1}/${total} against the video…`, {
+            phase: "analyze",
+            percent: null,
+          });
+          try {
+            const refined = await api.refineJob(
+              cfg,
+              jobId,
+              {
+                windows: [window],
+                clips: [original],
+                clipLength,
+                videoTitle: video.title,
+                knownCategories: [...categories],
+                scope: "moment",
+              },
+              signal,
+            );
+            clip = refined.clips[0] ?? original;
+            rememberCategory(categories, clip.category);
+            addedCost = refined.costUsd;
+            addedEvents = refined.usageEvents ?? [];
+          } catch (err) {
+            if (isJobCancelledError(err)) throw err;
+            const message = err instanceof Error ? err.message : String(err);
+            say(onLog, `Video check failed (${message}). Keeping the transcript cut.`);
+          }
+          return { window, clip, addedCost, addedEvents };
+        },
+        finish: async (index, checked) => {
+          refinedClips[index] = checked.clip;
+          costUsd += checked.addedCost;
+          usageEvents = [...usageEvents, ...checked.addedEvents];
+          say(
+            onLog,
+            `Rendering clip ${index + 1}/${total}. Later moments download while it crops.`,
+            { phase: "render", percent: null },
           );
-          clip = refined.clips[0] ?? original;
-          rememberCategory(categories, clip.category);
-          addedCost = refined.costUsd;
-          addedEvents = refined.usageEvents ?? [];
-        } catch (err) {
-          if (isJobCancelledError(err)) throw err;
-          const message = err instanceof Error ? err.message : String(err);
-          say(onLog, `Video check failed (${message}). Keeping the transcript cut.`);
-        }
-        return { window, clip, addedCost, addedEvents };
+          const renderBody = {
+            video,
+            window: checked.window,
+            clip: checked.clip,
+            costUsd,
+            usageEvents,
+            expectedCount: total,
+            roster,
+          };
+          try {
+            await api.renderClip(cfg, jobId, renderBody, signal);
+          } catch (err) {
+            if (isJobCancelledError(err)) throw err;
+            await api.renderClip(cfg, jobId, renderBody, signal);
+          }
+        },
+      });
+    },
+    registerStoryWindows: () => input.prepareStoryWindows(refinedClips),
+    finishRender: () => api.finishRender(cfg, jobId, signal),
+  });
+  await clearStoryUploadRecovery(jobId);
+  say(onLog, "Every moment is with the renderer.", { phase: "render", percent: 100 });
+}
+
+/** Resume only the story-window registration after a previous attempt left a
+ * durable recovery manifest. Existing batch IDs/payloads make replay safe. */
+export async function resumeStoryUploadRegistration(
+  cfg: AgentConfig,
+  recovery: StoryUploadRecovery,
+  onLog?: LogFn,
+  signal?: AbortSignal,
+): Promise<void> {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "encyclipedia-agent-story-recovery-"));
+  try {
+    await uploadStoryScenes({
+      cfg,
+      jobId: recovery.jobId,
+      videoId: recovery.videoId,
+      scenes: recovery.scenes,
+      clipCount: recovery.clipCount,
+      onLog,
+      signal,
+      recovery: {
+        youtubeUrl: recovery.youtubeUrl,
+        clipLength: recovery.clipLength,
+        videoTitle: recovery.videoTitle,
+        source: recovery.source,
       },
-      finish: async (index, checked) => {
-        refinedClips[index] = checked.clip;
-        costUsd += checked.addedCost;
-        usageEvents = [...usageEvents, ...checked.addedEvents];
-        say(
-          onLog,
-          `Rendering clip ${index + 1}/${total}. Later moments download while it crops.`,
-          { phase: "render", percent: null },
-        );
-        const renderBody = {
-          video,
-          window: checked.window,
-          clip: checked.clip,
-          costUsd,
-          usageEvents,
-          expectedCount: total,
-          roster,
-        };
-        try {
-          await api.renderClip(cfg, jobId, renderBody, signal);
-        } catch (err) {
-          if (isJobCancelledError(err)) throw err;
-          await api.renderClip(cfg, jobId, renderBody, signal);
+      materialize: async (startSec, durationSec, name) => {
+        const outputPath = path.join(workDir, `${name}.mp4`);
+        if (recovery.source.kind === "local") {
+          try {
+            await assertReadableVideo(recovery.source.filePath);
+          } catch {
+            throw new Error("Cannot resume story upload: the original local source is missing or unmounted. Reconnect it on this computer and retry.");
+          }
+          await cutMediaSection(recovery.source.filePath, startSec, durationSec, outputPath);
+          return outputPath;
         }
+        const downloaded = await downloadSection(
+          recovery.youtubeUrl,
+          startSec,
+          durationSec,
+          workDir,
+          (update) => onLog?.({ phase: "download", percent: update.percent, detail: update.detail }),
+          name,
+          signal,
+        );
+        if (!(await fileHasVideoStream(downloaded))) {
+          throw new Error("The downloaded story section has no picture.");
+        }
+        return downloaded;
       },
     });
-    const storyWindows = input.prepareStoryWindows
-      ? await input.prepareStoryWindows(refinedClips)
-      : [];
-    await api.finishRender(cfg, jobId, signal, storyWindows);
-    say(onLog, "Every moment is with the renderer.", { phase: "render", percent: 100 });
-  } catch (err) {
-    if (!isJobCancelledError(err)) {
-      await api.finishRender(cfg, jobId, signal).catch(() => {});
-    }
-    throw err;
+    await finishStoryRenderIdempotently(() => api.finishRender(cfg, recovery.jobId, signal));
+    await clearStoryUploadRecovery(recovery.jobId);
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
